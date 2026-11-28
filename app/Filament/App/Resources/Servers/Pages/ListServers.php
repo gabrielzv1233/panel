@@ -12,6 +12,7 @@ use App\Filament\Components\Tables\Columns\ServerEntryColumn;
 use App\Filament\Server\Pages\Console;
 use App\Models\Server;
 use App\Repositories\Daemon\DaemonServerRepository;
+use App\Services\Servers\ServerStatusPrefetchService;
 use App\Traits\Filament\CanCustomizeHeaderActions;
 use App\Traits\Filament\CanCustomizeHeaderWidgets;
 use Filament\Actions\Action;
@@ -19,6 +20,7 @@ use Filament\Actions\ActionGroup;
 use Filament\Notifications\Notification;
 use Filament\Resources\Pages\ListRecords;
 use Filament\Schemas\Components\Tabs\Tab;
+use Filament\Support\Components\Attributes\Unexposed;
 use Filament\Support\Enums\Alignment;
 use Filament\Support\Enums\IconSize;
 use Filament\Tables\Columns\Column;
@@ -27,8 +29,11 @@ use Filament\Tables\Columns\Layout\Stack;
 use Filament\Tables\Columns\TextColumn;
 use Filament\Tables\Filters\SelectFilter;
 use Filament\Tables\Table;
+use Illuminate\Contracts\Pagination\CursorPaginator;
+use Illuminate\Contracts\Pagination\Paginator;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Support\Collection;
 use Livewire\Attributes\On;
 
 class ListServers extends ListRecords
@@ -167,6 +172,20 @@ class ListServers extends ListRecords
                     ->hidden(fn () => $this->showingOwnServers())
                     ->preload(),
             ]);
+    }
+
+    #[Unexposed]
+    public function getTableRecords(): Collection|Paginator|CursorPaginator
+    {
+        $alreadyLoaded = $this->cachedTableRecords !== null;
+        $records = parent::getTableRecords();
+
+        if (!$alreadyLoaded && !$this->usingGrid()) {
+            (new ServerStatusPrefetchService(new DaemonServerRepository()))
+                ->prefetch($records instanceof Collection ? $records->all() : $records->items());
+        }
+
+        return $records;
     }
 
     public function updatedActiveTab(): void

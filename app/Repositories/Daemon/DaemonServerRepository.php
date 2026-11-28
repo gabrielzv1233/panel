@@ -99,6 +99,26 @@ class DaemonServerRepository extends DaemonRepository
     }
 
     /**
+     * Fetch the node's server details in one request. A malformed response is not an empty node.
+     *
+     * @return list<mixed>|null
+     *
+     * @throws ConnectionException
+     * @throws RequestException
+     */
+    public function getNodeDetails(int $timeout = 1): ?array
+    {
+        $response = $this->getHttpClient()->connectTimeout($timeout)->timeout($timeout)->get('/api/servers')->throw();
+        $servers = $response->json();
+
+        if (!$response->successful() || !str_starts_with(ltrim($response->body()), '[') || !is_array($servers) || !array_is_list($servers)) {
+            return null;
+        }
+
+        return $servers;
+    }
+
+    /**
      * Creates a new server on the daemon.
      *
      * @throws ConnectionException
