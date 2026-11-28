@@ -110,6 +110,9 @@ class ServerTransferController extends Controller
             return $server;
         });
 
+        cache()->forget("servers.$server->uuid.status");
+        cache()->forget("servers.$server->uuid.resources");
+
         // Delete the server from the old node making sure to point it to the old node so
         // that we do not delete it from the new node the server was transferred to.
         try {

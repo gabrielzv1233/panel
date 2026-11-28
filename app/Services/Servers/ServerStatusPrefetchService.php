@@ -39,7 +39,7 @@ class ServerStatusPrefetchService
                 continue;
             }
 
-            $node = reset($servers)->node;
+            $node = $servers[array_key_first($servers)]->node;
 
             try {
                 cache()->lock("nodes.$node->id.server-data-lock", 20)->block(6, function () use ($node, $servers) {
@@ -60,7 +60,7 @@ class ServerStatusPrefetchService
     private function missingKeys(array $servers): array
     {
         $missing = [];
-        foreach ($servers as $uuid => $server) {
+        foreach (array_keys($servers) as $uuid) {
             $status = !cache()->has("servers.$uuid.status");
             $resources = !cache()->has("servers.$uuid.resources");
 
