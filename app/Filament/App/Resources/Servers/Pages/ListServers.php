@@ -181,7 +181,7 @@ class ListServers extends ListRecords
         $records = parent::getTableRecords();
 
         if (!$alreadyLoaded && !$this->usingGrid()) {
-            (new ServerStatusPrefetchService($this->daemonServerRepository))
+            (new ServerStatusPrefetchService(new DaemonServerRepository()))
                 ->prefetch($records instanceof Collection ? $records->all() : $records->items());
         }
 
@@ -300,7 +300,6 @@ class ListServers extends ListRecords
                 ->send();
 
             cache()->forget("servers.$server->uuid.status");
-            cache()->forget("servers.$server->uuid.resources");
 
             $this->redirect(self::getUrl(['tab' => $this->activeTab]));
         } catch (ConnectionException) {

@@ -36,8 +36,6 @@ class PowerController extends ClientApiController
 
         // remove old value from cache so new value appears in API response
         cache()->forget("resources:$server->uuid");
-        cache()->forget("servers.$server->uuid.status");
-        cache()->forget("servers.$server->uuid.resources");
 
         return $this->returnNoContent();
     }

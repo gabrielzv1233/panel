@@ -29,40 +29,70 @@ class ServerStatusPrefetchService
 
         $groups = [];
         foreach ($records as $server) {
-            if ($server instanceof Server && !$server->node->isUnderMaintenance() && !$server->node->isUnreachable()) {
+            if ($server instanceof Server && !$server->node->isUnderMaintenance()) {
                 $groups[$server->node_id][$server->uuid] = $server;
             }
         }
 
-        foreach ($groups as $servers) {
-            if (count($this->missingKeys($servers)) < 2) {
+        $candidates = [];
+        foreach ($groups as $nodeId => $servers) {
+            if (count($servers) < 2) {
                 continue;
             }
 
             $node = $servers[array_key_first($servers)]->node;
+            if (!$node->isUnreachable() && !cache()->has("nodes.$nodeId.bulk-server-data-backoff") && count($this->missingKeys($servers)) >= 2) {
+                $candidates[$nodeId] = $servers;
+            }
+        }
+
+        if ($candidates === []) {
+            return;
+        }
+
+        // Wings serializes every registered server, not just those displayed.
+        // Count the assigned servers in one query, and only batch if the estimated
+        // number of serialized objects does not exceed the individual cache misses.
+        $counts = Server::query()->whereIn('node_id', array_keys($candidates))
+            ->selectRaw('node_id, count(*) as aggregate')
+            ->groupBy('node_id')->pluck('aggregate', 'node_id');
+
+        foreach ($candidates as $nodeId => $servers) {
+            $node = $servers[array_key_first($servers)]->node;
+            $count = (int) ($counts[$nodeId] ?? 0);
+            if ($count < count($servers)) {
+                continue;
+            }
 
             try {
-                cache()->lock("nodes.$node->id.server-data-lock", 20)->block(6, function () use ($node, $servers) {
-                    if (!$node->isUnderMaintenance() && !$node->isUnreachable()) {
-                        $this->refresh($node, $servers);
+                cache()->lock("nodes.$nodeId.server-data-lock", 20)->block(1, function () use ($node, $servers, $count) {
+                    if (!$node->isUnderMaintenance() && !$node->isUnreachable() && !cache()->has("nodes.$node->id.bulk-server-data-backoff")) {
+                        $this->refresh($node, $servers, $count);
                     }
                 });
             } catch (LockTimeoutException) {
-                // A different request is refreshing this node. Let normal lookups handle any remaining misses.
+                // Let the original individual lookup path handle remaining cache misses.
             }
         }
     }
 
     /**
-     * @param array<string, Server> $servers
+     * @param  array<string, Server>  $servers
      * @return array<string, array{status: bool, resources: bool}>
      */
     private function missingKeys(array $servers): array
     {
+        $keys = [];
+        foreach (array_keys($servers) as $uuid) {
+            $keys[] = "servers.$uuid.status";
+            $keys[] = "servers.$uuid.resources";
+        }
+
+        $cached = cache()->many($keys);
         $missing = [];
         foreach (array_keys($servers) as $uuid) {
-            $status = !cache()->has("servers.$uuid.status");
-            $resources = !cache()->has("servers.$uuid.resources");
+            $status = !isset($cached["servers.$uuid.status"]);
+            $resources = !isset($cached["servers.$uuid.resources"]);
 
             if ($status || $resources) {
                 $missing[$uuid] = ['status' => $status, 'resources' => $resources];
@@ -73,93 +103,74 @@ class ServerStatusPrefetchService
     }
 
     /**
-     * @param array<string, Server> $servers
+     * @param  array<string, Server>  $servers
      */
-    private function refresh(Node $node, array $servers): void
+    private function refresh(Node $node, array $servers, int $nodeServerCount): void
     {
         $missing = $this->missingKeys($servers);
-        if (count($missing) < 2) {
+        $requests = 0;
+        foreach ($missing as $keys) {
+            $requests += (int) $keys['status'] + (int) $keys['resources'];
+        }
+
+        if (count($missing) < 2 || $nodeServerCount > $requests) {
             return;
         }
 
+        // Match the existing cache lifetime, measured from the start of retrieval.
+        $expiresAt = now()->addSeconds(15);
         try {
             $details = $this->repository->setNode($node)->getNodeDetails();
-        } catch (ConnectionException) {
-            $node->markUnreachable();
-
-            return;
-        } catch (RequestException $exception) {
-            // Older or incompatible Wings versions may not expose this endpoint.
-            if (!$exception->response->notFound()) {
-                $node->markUnreachable();
-            }
-
-            return;
+        } catch (ConnectionException|RequestException) {
+            $details = null;
         }
 
-        // Fall back to individual requests for an unexpected response, not a false empty node.
         if ($details === null) {
+            // A bulk failure alone does not establish that individual endpoints are
+            // unreachable. Temporarily skip only this optional optimization.
+            cache()->put("nodes.$node->id.bulk-server-data-backoff", true, now()->addSeconds(15));
+
             return;
         }
 
         $entries = [];
-        $complete = true;
         foreach ($details as $entry) {
             $uuid = is_array($entry) && is_array($entry['configuration'] ?? null) ? ($entry['configuration']['uuid'] ?? null) : null;
-            if (!is_string($uuid) || $uuid === '') {
-                $complete = false;
-
+            if (!is_string($uuid) || !isset($missing[$uuid])) {
                 continue;
             }
 
-            if (!isset($missing[$uuid])) {
-                continue;
-            }
-
-            // Do not trust duplicate entries for the same server.
+            // Ambiguous duplicates must use the original individual lookup.
             $entries[$uuid] = array_key_exists($uuid, $entries) ? null : $entry;
         }
 
         // A transfer or deletion may have completed while the Wings request was in flight.
-        $currentUuids = $node->servers()->whereIn('uuid', array_keys($missing))->pluck('uuid');
-        $expiresAt = now()->addSeconds(15);
+        $currentUuids = $node->servers()->whereIn('uuid', array_keys($entries))->pluck('uuid');
         foreach ($currentUuids as $uuid) {
-            $keys = $missing[$uuid];
-            if (!array_key_exists($uuid, $entries)) {
-                if (!$complete) {
-                    continue;
-                }
-
-                $status = ContainerStatus::Missing;
-                $resources = [];
-            } elseif ($entries[$uuid] === null) {
+            $entry = $entries[$uuid] ?? null;
+            if ($entry === null) {
                 continue;
-            } else {
-                $entry = $entries[$uuid];
-                $state = $entry['state'] ?? null;
-                $status = is_string($state) ? ContainerStatus::tryFrom($state) : null;
-                $resources = $entry['utilization'] ?? null;
-
-                if (!is_array($resources) || ($resources !== [] && array_is_list($resources))) {
-                    $resources = null;
-                } else {
-                    foreach (['cpu_absolute', 'memory_bytes', 'disk_bytes', 'uptime'] as $field) {
-                        if (array_key_exists($field, $resources) && !is_int($resources[$field]) && !is_float($resources[$field])) {
-                            $resources = null;
-
-                            break;
-                        }
-                    }
-                }
             }
 
-            // A Wings callback or another request may have cached newer data while we waited.
-            // Never replace an existing value, even if the other cache key was missing.
-            if ($keys['status'] && $status !== null) {
+            $keys = $missing[$uuid];
+            $state = $entry['state'] ?? null;
+            $status = is_string($state) ? ContainerStatus::tryFrom($state) : null;
+            $resources = $entry['utilization'] ?? null;
+
+            // Missing or unusable fields are left uncached so the existing lookup
+            // can determine their value. Keep every field of a usable resource array.
+            // Never replace a value written by a Wings callback or another request.
+            if ($keys['status'] && $status !== null && $status !== ContainerStatus::Missing) {
                 cache()->add("servers.$uuid.status", $status, $expiresAt);
             }
 
-            if ($keys['resources'] && $resources !== null) {
+            if ($keys['resources'] && is_array($resources) && ($resources === [] || !array_is_list($resources))) {
+                foreach (['cpu_absolute', 'memory_bytes', 'disk_bytes', 'uptime'] as $field) {
+                    if (array_key_exists($field, $resources) && !is_numeric($resources[$field])) {
+                        continue 2;
+                    }
+                }
+
                 cache()->add("servers.$uuid.resources", $resources, $expiresAt);
             }
         }

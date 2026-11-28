@@ -226,3 +226,34 @@ it('does not query per row in the list layout', function () {
 
     expect($count())->toBe($baseline);
 });
+
+it('uses one bulk request for visible servers on the compact dashboard', function () {
+    [$user, $first] = generateTestAccount();
+    $user->setCustomization(CustomizationKey::DashboardLayout, 'table');
+    $second = createServerModel(['user_id' => $user->id, 'node_id' => $first->node_id]);
+    $hidden = createServerModel(['node_id' => $first->node_id]);
+    $node = $first->node;
+    $headers = ['User-Agent' => "Pelican Wings/v1.0.0 (id:$node->daemon_token_id)"];
+    $entries = array_map(fn ($server) => [
+        'configuration' => ['uuid' => $server->uuid],
+        'state' => 'running',
+        'utilization' => ['cpu_absolute' => 1, 'memory_bytes' => 1024, 'disk_bytes' => 2048, 'uptime' => 1000],
+    ], [$first, $second, $hidden]);
+
+    Http::fake([
+        "$node->fqdn*/api/servers" => Http::response($entries, 200, $headers),
+        '*' => Http::response(['cpu_count' => 4, 'memory_total' => 4096, 'disk_total' => 8192], 200, $headers),
+    ]);
+    $this->actingAs($user);
+
+    livewire(ListServers::class)
+        ->assertSuccessful()
+        ->assertCanSeeTableRecords([$first, $second])
+        ->assertCanNotSeeTableRecords([$hidden]);
+
+    $requests = Http::recorded(fn ($request) => str_contains($request->url(), '/api/servers'));
+    expect($requests)->toHaveCount(1)
+        ->and(str_ends_with($requests[0][0]->url(), '/api/servers'))->toBeTrue()
+        ->and(cache()->has("servers.$hidden->uuid.status"))->toBeFalse()
+        ->and(cache()->has("servers.$hidden->uuid.resources"))->toBeFalse();
+});

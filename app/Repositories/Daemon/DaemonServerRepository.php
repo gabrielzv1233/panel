@@ -106,12 +106,12 @@ class DaemonServerRepository extends DaemonRepository
      * @throws ConnectionException
      * @throws RequestException
      */
-    public function getNodeDetails(int $timeout = 5): ?array
+    public function getNodeDetails(int $timeout = 1): ?array
     {
-        $response = $this->getHttpClient()->connectTimeout(min(2, $timeout))->timeout($timeout)->get('/api/servers')->throw();
+        $response = $this->getHttpClient()->connectTimeout($timeout)->timeout($timeout)->get('/api/servers')->throw();
         $servers = $response->json();
 
-        if (!str_starts_with(ltrim($response->body()), '[') || !is_array($servers) || !array_is_list($servers)) {
+        if (!$response->successful() || !str_starts_with(ltrim($response->body()), '[') || !is_array($servers) || !array_is_list($servers)) {
             return null;
         }
 

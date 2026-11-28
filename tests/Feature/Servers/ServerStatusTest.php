@@ -152,7 +152,7 @@ it('uses separate bulk requests for separate nodes', function () {
     Http::assertSentCount(2);
 });
 
-it('backs off an unreachable bulk node without affecting other nodes', function () {
+it('leaves unreachable node detection to individual lookups without affecting other nodes', function () {
     $a = Node::factory()->create();
     $b = Node::factory()->create();
     $first = createServerModel(['node_id' => $a->id]);
@@ -162,25 +162,30 @@ it('backs off an unreachable bulk node without affecting other nodes', function 
     Http::preventStrayRequests();
     Http::fake([
         "$a->fqdn*/api/servers" => Http::failedConnection(),
+        "$a->fqdn*/api/servers/*" => Http::failedConnection(),
         "$b->fqdn*/api/servers" => wingsResponse($b, [bulkWingsEntry($third), bulkWingsEntry($fourth)]),
     ]);
 
     prefetchServerStatus($first, $second, $third, $fourth);
 
-    expect($a->isUnreachable())->toBeTrue()
+    expect($a->isUnreachable())->toBeFalse()
         ->and($first->retrieveStatus())->toBe(ContainerStatus::Missing)
+        ->and($a->isUnreachable())->toBeTrue()
         ->and($second->retrieveResources())->toBe([])
         ->and($b->isUnreachable())->toBeFalse()
         ->and($third->retrieveStatus())->toBe(ContainerStatus::Running);
-    Http::assertSentCount(2);
+    Http::assertSentCount(3);
 });
 
-it('caches absent servers without marking the node unreachable', function () {
+it('confirms absent servers through individual lookups without marking the node unreachable', function () {
     $node = Node::factory()->create();
     $first = createServerModel(['node_id' => $node->id]);
     $second = createServerModel(['node_id' => $node->id]);
     Http::preventStrayRequests();
-    Http::fake(["$node->fqdn*/api/servers" => wingsResponse($node, [bulkWingsEntry($second)])]);
+    Http::fake([
+        "$node->fqdn*/api/servers" => wingsResponse($node, [bulkWingsEntry($second)]),
+        "$node->fqdn*/api/servers/$first->uuid" => wingsResponse($node, null, 404),
+    ]);
 
     prefetchServerStatus($first, $second);
 
@@ -188,22 +193,26 @@ it('caches absent servers without marking the node unreachable', function () {
         ->and($first->retrieveResources())->toBe([])
         ->and($second->retrieveStatus())->toBe(ContainerStatus::Running)
         ->and($node->isUnreachable())->toBeFalse();
-    Http::assertSentCount(1);
+    Http::assertSentCount(3);
 });
 
-it('handles an empty node response without marking it unreachable', function () {
+it('falls back to individual lookups for an empty node response', function () {
     $node = Node::factory()->create();
     $first = createServerModel(['node_id' => $node->id]);
     $second = createServerModel(['node_id' => $node->id]);
     Http::preventStrayRequests();
-    Http::fake(["$node->fqdn*/api/servers" => wingsResponse($node, [])]);
+    Http::fake([
+        "$node->fqdn*/api/servers" => wingsResponse($node, []),
+        "$node->fqdn*/api/servers/$first->uuid" => wingsResponse($node, null, 404),
+        "$node->fqdn*/api/servers/$second->uuid" => wingsResponse($node, null, 404),
+    ]);
 
     prefetchServerStatus($first, $second);
 
     expect($first->retrieveStatus())->toBe(ContainerStatus::Missing)
         ->and($second->retrieveResources())->toBe([])
         ->and($node->isUnreachable())->toBeFalse();
-    Http::assertSentCount(1);
+    Http::assertSentCount(3);
 });
 
 it('does not prefetch a single server or a maintenance node', function () {
@@ -321,17 +330,149 @@ it('does not interpret an unexpected bulk object as an empty node', function () 
     Http::assertSentCount(2);
 });
 
-it('backs off authentication failures without caching missing statuses', function () {
+it('falls back after a bulk authentication failure without poisoning the node cache', function () {
     $node = Node::factory()->create();
     $first = createServerModel(['node_id' => $node->id]);
     $second = createServerModel(['node_id' => $node->id]);
     Http::preventStrayRequests();
-    Http::fake(["$node->fqdn*/api/servers" => wingsResponse($node, ['error' => 'unauthorized'], 401)]);
+    Http::fake([
+        "$node->fqdn*/api/servers" => wingsResponse($node, ['error' => 'unauthorized'], 401),
+        "$node->fqdn*/api/servers/$first->uuid" => wingsResponse($node, ['state' => 'running']),
+    ]);
 
     prefetchServerStatus($first, $second);
 
-    expect($node->isUnreachable())->toBeTrue()
-        ->and($first->retrieveStatus())->toBe(ContainerStatus::Missing)
-        ->and(cache()->has("servers.$first->uuid.status"))->toBeFalse();
+    prefetchServerStatus($first, $second);
+
+    expect($node->isUnreachable())->toBeFalse()
+        ->and(cache()->has("servers.$first->uuid.status"))->toBeFalse()
+        ->and($first->retrieveStatus())->toBe(ContainerStatus::Running);
+    Http::assertSentCount(2);
+});
+
+it('skips bulk retrieval when the node has more servers than individual cache misses', function () {
+    $node = Node::factory()->create();
+    $first = createServerModel(['node_id' => $node->id]);
+    $second = createServerModel(['node_id' => $node->id]);
+    foreach (range(1, 3) as $ignored) {
+        createServerModel(['node_id' => $node->id]);
+    }
+
+    Http::preventStrayRequests();
+    Http::fake(["$node->fqdn*/api/servers/*" => wingsResponse($node, ['state' => 'running', 'utilization' => ['memory_bytes' => 1024]])]);
+
+    prefetchServerStatus($first, $second);
+
+    Http::assertNothingSent();
+    expect($first->retrieveStatus())->toBe(ContainerStatus::Running)
+        ->and($first->retrieveResources())->toBe(['memory_bytes' => 1024])
+        ->and($second->retrieveStatus())->toBe(ContainerStatus::Running)
+        ->and($second->retrieveResources())->toBe(['memory_bytes' => 1024]);
+    Http::assertSentCount(4);
+});
+
+it('includes all resource fields and does not replace already cached resources', function () {
+    $node = Node::factory()->create();
+    $first = createServerModel(['node_id' => $node->id]);
+    $second = createServerModel(['node_id' => $node->id]);
+    $resources = [
+        'memory_bytes' => 1024,
+        'memory_limit_bytes' => 4096,
+        'cpu_absolute' => 1.5,
+        'network' => ['rx_bytes' => 123, 'tx_bytes' => 456],
+        'disk_io' => ['read_bytes' => 10, 'write_bytes' => 20],
+        'disk_bytes' => 12345,
+        'uptime' => 1000,
+        'state' => 'running',
+        'future_field' => ['value' => 42],
+    ];
+    cache()->put("servers.$first->uuid.resources", ['memory_bytes' => 7], now()->addSeconds(15));
+    Http::preventStrayRequests();
+    Http::fake(["$node->fqdn*/api/servers" => wingsResponse($node, [bulkWingsEntry($first, 'running', $resources), bulkWingsEntry($second, 'running', $resources)])]);
+
+    prefetchServerStatus($first, $second);
+
+    expect($first->retrieveResources())->toBe(['memory_bytes' => 7])
+        ->and($second->retrieveResources())->toBe($resources);
     Http::assertSentCount(1);
+});
+
+it('uses individual lookups when the bulk endpoint is unavailable', function (int $status) {
+    $node = Node::factory()->create();
+    $first = createServerModel(['node_id' => $node->id]);
+    $second = createServerModel(['node_id' => $node->id]);
+    Http::preventStrayRequests();
+    Http::fake([
+        "$node->fqdn*/api/servers" => wingsResponse($node, null, $status),
+        "$node->fqdn*/api/servers/*" => wingsResponse($node, ['state' => 'running', 'utilization' => ['memory_bytes' => 1024]]),
+    ]);
+
+    prefetchServerStatus($first, $second);
+
+    expect($node->isUnreachable())->toBeFalse()
+        ->and($first->retrieveStatus())->toBe(ContainerStatus::Running)
+        ->and($second->retrieveResources())->toBe(['memory_bytes' => 1024]);
+    Http::assertSentCount(3);
+})->with([404, 403, 500, 502]);
+
+it('does not cache duplicate entries and isolates malformed utilization', function () {
+    $node = Node::factory()->create();
+    $first = createServerModel(['node_id' => $node->id]);
+    $second = createServerModel(['node_id' => $node->id]);
+    $third = createServerModel(['node_id' => $node->id]);
+    Http::preventStrayRequests();
+    Http::fake([
+        "$node->fqdn*/api/servers" => wingsResponse($node, [
+            bulkWingsEntry($first),
+            bulkWingsEntry($first, 'offline'),
+            bulkWingsEntry($second, 'running', ['memory_bytes' => ['invalid']]),
+            bulkWingsEntry($third),
+        ]),
+        "$node->fqdn*/api/servers/*" => wingsResponse($node, ['state' => 'offline', 'utilization' => ['memory_bytes' => 42]]),
+    ]);
+
+    prefetchServerStatus($first, $second, $third);
+
+    expect($first->retrieveStatus())->toBe(ContainerStatus::Offline)
+        ->and($second->retrieveStatus())->toBe(ContainerStatus::Running)
+        ->and($second->retrieveResources())->toBe(['memory_bytes' => 42])
+        ->and($third->retrieveStatus())->toBe(ContainerStatus::Running);
+    Http::assertSentCount(3);
+});
+
+it('does not warm caches for a server reassigned during retrieval', function () {
+    $node = Node::factory()->create();
+    $destination = Node::factory()->create();
+    $first = createServerModel(['node_id' => $node->id]);
+    $second = createServerModel(['node_id' => $node->id]);
+    Http::preventStrayRequests();
+    Http::fake(["$node->fqdn*/api/servers" => function () use ($node, $destination, $first, $second) {
+        Server::query()->whereKey($first->id)->update(['node_id' => $destination->id]);
+
+        return wingsResponse($node, [bulkWingsEntry($first), bulkWingsEntry($second)])();
+    }]);
+
+    prefetchServerStatus($first, $second);
+
+    expect(cache()->has("servers.$first->uuid.status"))->toBeFalse()
+        ->and(cache()->has("servers.$first->uuid.resources"))->toBeFalse()
+        ->and($second->retrieveStatus())->toBe(ContainerStatus::Running);
+    Http::assertSentCount(1);
+});
+
+it('does not issue another bulk request when the refresh lock is held', function () {
+    $node = Node::factory()->create();
+    $first = createServerModel(['node_id' => $node->id]);
+    $second = createServerModel(['node_id' => $node->id]);
+    Http::preventStrayRequests();
+    Http::fake([]);
+    $lock = cache()->lock("nodes.$node->id.server-data-lock", 20);
+    expect($lock->get())->toBeTrue();
+
+    try {
+        prefetchServerStatus($first, $second);
+        Http::assertNothingSent();
+    } finally {
+        $lock->release();
+    }
 });
